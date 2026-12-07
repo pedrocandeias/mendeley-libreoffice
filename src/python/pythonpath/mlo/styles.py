@@ -15,27 +15,60 @@ that only want the text can treat an entry as the string it is.
 """
 
 import re
+from datetime import date
 
 EN_DASH = "–"
 
 
 class FormattedText(str):
-    """A rendered string plus the ranges within it that are italic.
+    """A rendered string plus the ranges within it that are italic or
+    hyperlinks.
 
     Subclasses str so every existing caller — tests, the demo script,
     anything joining or printing entries — keeps working unchanged;
-    only the document layer looks at .spans.
+    only the document layer looks at .spans and .links.
 
     spans is a tuple of (start, end) character offsets, non-overlapping
-    and in ascending order.
+    and in ascending order. links is a tuple of (start, end, url): the
+    text at [start:end] is a URL or DOI and should point at url.
     """
 
     spans = ()
+    links = ()
 
-    def __new__(cls, text, spans=()):
+    def __new__(cls, text, spans=(), links=()):
         obj = str.__new__(cls, text)
         obj.spans = tuple(spans)
+        obj.links = tuple(links)
         return obj
+
+
+_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+_DOI_TAIL_RE = re.compile(r"\bdoi:\s*(10\.[^\s]+)", re.IGNORECASE)
+_LINK_TRAIL = ".,;:)]}'\""
+
+
+def link_spans(text):
+    """(start, end, url) for every URL and 'doi:' DOI in a rendered entry.
+
+    Trailing punctuation that belongs to the sentence, not the link,
+    is left out of the span.
+    """
+    links = []
+    for m in _URL_RE.finditer(text):
+        start, end = m.start(), m.end()
+        while end > start and text[end - 1] in _LINK_TRAIL:
+            end -= 1
+        if end > start:
+            links.append((start, end, text[start:end]))
+    for m in _DOI_TAIL_RE.finditer(text):
+        start, end = m.start(1), m.end(1)
+        while end > start and text[end - 1] in _LINK_TRAIL:
+            end -= 1
+        if end > start:
+            links.append((start, end, "https://doi.org/" + text[start:end]))
+    links.sort()
+    return links
 
 
 # ---------------------------------------------------------------- helpers
@@ -81,9 +114,9 @@ def _sentence(s):
     return s
 
 
-def _year_str(rec, suffix=""):
+def _year_str(rec, suffix="", no_date="n.d."):
     y = rec.get("year")
-    return (str(y) + suffix) if y else ("n.d." + suffix)
+    return (str(y) + suffix) if y else (no_date + suffix)
 
 
 def _first_family(rec):
@@ -93,9 +126,23 @@ def _first_family(rec):
     return rec.get("title") or ""
 
 
+_DOI_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:https?://)?(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+
+
+def _doi(rec):
+    """The record's DOI without any 'doi:' or 'https://doi.org/' prefix.
+
+    Libraries sometimes store the resolver URL in the DOI field; the
+    styles want the bare identifier and add their own prefix.
+    """
+    return _DOI_PREFIX_RE.sub("", rec.get("doi") or "").strip()
+
+
 def _doi_or_url(rec, doi_prefix="https://doi.org/"):
-    if rec.get("doi"):
-        return doi_prefix + rec["doi"]
+    doi = _doi(rec)
+    if doi:
+        return doi_prefix + doi
     return rec.get("url") or ""
 
 
@@ -114,6 +161,7 @@ def _locator_text(locator, style="pp"):
 # ---------------------------------------------------------------- base
 
 class Style(object):
+    no_date = "n.d."
     id = ""
     name = ""
     kind = "author-date"          # or "numeric"
@@ -125,6 +173,10 @@ class Style(object):
     year_sep = ", "               # between names and year in citation
     locator_sep = ", "
     locator_style = "pp"          # "pp" -> p./pp. prefix; "none" -> bare
+    # Order of the works inside one grouped citation, "(A; B; C)":
+    #   "bib"  -> as in the reference list (alphabetical, then year)
+    #   "year" -> chronological, then as in the reference list
+    cite_order = "bib"
 
     def sort_key(self, rec):
         fam = _first_family(rec).lower()
@@ -152,7 +204,7 @@ class Style(object):
         for it in items:
             rec = it["rec"]
             seg = self.short_names(rec) + self.year_sep + \
-                _year_str(rec, it.get("year_suffix", ""))
+                _year_str(rec, it.get("year_suffix", ""), self.no_date)
             loc = _locator_text(it.get("locator"), self.locator_style)
             if loc:
                 seg += self.locator_sep + loc
@@ -198,7 +250,8 @@ class Style(object):
 
     def entry(self, rec, year_suffix="", number=None):
         text = self._render_entry(rec, year_suffix, number)
-        return FormattedText(text, self.italic_spans(rec, text))
+        return FormattedText(text, self.italic_spans(rec, text),
+                             link_spans(text))
 
 
 # ---------------------------------------------------------------- APA 7
@@ -222,7 +275,7 @@ class APA(Style):
 
     def _head(self, rec, ys):
         names = self._names(rec.get("authors") or [])
-        year = "(%s)." % _year_str(rec, ys)
+        year = "(%s)." % _year_str(rec, ys, self.no_date)
         if not names:
             return _clean_join([_sentence(rec.get("title", "")), year])
         return _clean_join([_sentence(names), year])
@@ -285,15 +338,60 @@ class APA(Style):
                             _sentence(rec.get("publisher", "")),
                             _doi_or_url(rec)])
 
+    def format_report_edition(self, edition):
+        if edition.isdigit():
+            value = int(edition)
+            suffix = ("th" if 10 <= value % 100 <= 20 else
+                      {1: "st", 2: "nd", 3: "rd"}.get(value % 10, "th"))
+            return "%d%s ed." % (value, suffix)
+        return "%s ed." % edition
+
     def entry_report(self, rec, ys=""):
-        return _clean_join([self._head(rec, ys), self._title_after_head(rec),
+        title = self._title_after_head(rec)
+        number = str(rec.get("number") or "").strip()
+        if number:
+            raw_title = rec.get("title", "")
+            details = [number] if number not in raw_title else []
+            edition = str(rec.get("edition") or "").strip()
+            if edition:
+                details.append(self.format_report_edition(edition))
+            if details:
+                title = _sentence("%s (%s)" % (
+                    raw_title if rec.get("authors") else "", "; ".join(details)))
+        return _clean_join([self._head(rec, ys), title,
                             _sentence(rec.get("publisher", "")),
                             _doi_or_url(rec)])
 
+    database_label = "Database"
+    months = ("January", "February", "March", "April", "May", "June",
+              "July", "August", "September", "October", "November", "December")
+
+    def retrieval_text(self, rec):
+        # Never invent a retrieval date from the publication year or today.
+        value = rec.get("accessed")
+        if not value:
+            return ""
+        try:
+            accessed = date.fromisoformat(value)
+        except (TypeError, ValueError):
+            return ""
+        return self.format_retrieval_date(accessed)
+
+    def format_retrieval_date(self, accessed):
+        return "Retrieved %s %d, %d, from" % (
+            self.months[accessed.month - 1], accessed.day, accessed.year)
+
     def entry_webpage(self, rec, ys=""):
-        return _clean_join([self._head(rec, ys), self._title_after_head(rec),
+        title = self._title_after_head(rec)
+        descriptor = ("[%s]" % self.database_label
+                      if rec.get("resource_type") == "database" else "")
+        if descriptor:
+            title = _sentence(_clean_join([
+                rec.get("title", "") if rec.get("authors") else "", descriptor]))
+        url = rec.get("url") or _doi_or_url(rec)
+        return _clean_join([self._head(rec, ys), title,
                             _sentence(rec.get("container") or rec.get("publisher", "")),
-                            rec.get("url") or _doi_or_url(rec)])
+                            self.retrieval_text(rec) if url else "", url])
 
     entry_generic = entry_report
 
@@ -308,6 +406,23 @@ class APA(Style):
         return [rec.get("title")]
 
 
+class APAPortuguese(APA):
+    """APA with European Portuguese no-date and retrieval-date labels."""
+    id = "apa-pt"
+    name = "APA 7 — Português (Portugal)"
+    no_date = "s.d."
+    database_label = "Base de dados"
+    months = ("janeiro", "fevereiro", "março", "abril", "maio", "junho",
+              "julho", "agosto", "setembro", "outubro", "novembro", "dezembro")
+
+    def format_report_edition(self, edition):
+        return "%s.ª ed." % edition if edition.isdigit() else "%s ed." % edition
+
+    def format_retrieval_date(self, accessed):
+        return "Consultado em %d de %s de %d, em" % (
+            accessed.day, self.months[accessed.month - 1], accessed.year)
+
+
 # ---------------------------------------------------------------- Harvard
 
 class Harvard(Style):
@@ -315,6 +430,7 @@ class Harvard(Style):
     name = "Harvard (Cite Them Right)"
     two_author_sep = " and "
     etal_min = 4
+    cite_order = "year"           # Cite Them Right lists them chronologically
 
     def _names(self, names):
         fmt = ["%s, %s" % (n["family"], _initials(n["given"], space=False))
@@ -336,7 +452,7 @@ class Harvard(Style):
         vol = rec.get("volume", "")
         if rec.get("issue"):
             vol += "(%s)" % rec["issue"]
-        tail = "doi:%s." % rec["doi"] if rec.get("doi") else ""
+        tail = "doi:%s." % _doi(rec) if _doi(rec) else ""
         return _clean_join([self._head(rec, ys),
                             "'%s'," % rec.get("title", ""),
                             rec.get("container", "") + ",",
@@ -522,7 +638,7 @@ class IEEE(Style):
                     "no. %s," % rec["issue"] if rec.get("issue") else "",
                     "pp. %s," % _pages_dash(rec["pages"]) if rec.get("pages") else "",
                     _sentence(_year_str(rec)),
-                    "doi: %s." % rec["doi"] if rec.get("doi") else ""]
+                    "doi: %s." % _doi(rec) if _doi(rec) else ""]
         elif t in ("paper-conference", "chapter"):
             segs = [names + "," if names else "",
                     '"%s,"' % rec.get("title", ""),
@@ -549,7 +665,7 @@ class IEEE(Style):
                     '"%s,"' % rec.get("title", ""),
                     rec.get("publisher", "") + "," if rec.get("publisher") else "",
                     _sentence(_year_str(rec)),
-                    "doi: %s." % rec["doi"] if rec.get("doi") else ""]
+                    "doi: %s." % _doi(rec) if _doi(rec) else ""]
         return _clean_join(segs)
 
     def italic_fields(self, rec):
@@ -689,7 +805,7 @@ def render_numeric_cluster(items, bracket, sep, collapse, loc_fmt="%s, %s"):
 
 # ---------------------------------------------------------------- registry
 
-STYLES = [APA(), Harvard(), ChicagoAD(), IEEE(), Vancouver()]
+STYLES = [APA(), APAPortuguese(), Harvard(), ChicagoAD(), IEEE(), Vancouver()]
 STYLE_MAP = dict((s.id, s) for s in STYLES)
 DEFAULT_STYLE = "apa"
 

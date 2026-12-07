@@ -391,6 +391,8 @@ _RESET_CHAR_PROPS = (
     "CharUnderline", "CharUnderlineColor",
     "CharStrikeout", "CharContoured", "CharShadowed",
     "CharEscapement", "CharEscapementHeight",
+    "HyperLinkURL", "HyperLinkTarget", "HyperLinkName",
+    "UnvisitedCharStyleName", "VisitedCharStyleName",
 )
 
 
@@ -430,6 +432,23 @@ def _apply_italics(text, entry_start, entry):
         pass          # formatting is cosmetic; never fail a refresh for it
 
 
+def _apply_links(text, entry_start, entry):
+    """Turn the URL and DOI ranges of an entry into hyperlinks."""
+    for start, end, url in getattr(entry, "links", ()):
+        try:
+            run = text.createTextCursorByRange(entry_start)
+            run.goRight(start, False)
+            run.goRight(end - start, True)
+            run.setPropertyValue("HyperLinkURL", url)
+            # Writer only colours a link set through the API when the
+            # link character styles are named explicitly.
+            run.setPropertyValue("UnvisitedCharStyleName", "Internet Link")
+            run.setPropertyValue("VisitedCharStyleName",
+                                 "Visited Internet Link")
+        except Exception:
+            continue  # cosmetic; never fail a refresh for it
+
+
 def update_bibliography(doc, entries):
     container, anchor = _bib_anchor(doc)
     if anchor is None:
@@ -446,11 +465,13 @@ def update_bibliography(doc, entries):
     cursor.collapseToEnd()
     if entries:
         _apply_italics(text, start.getStart(), entries[0])
+        _apply_links(text, start.getStart(), entries[0])
     for entry in entries[1:]:
         text.insertControlCharacter(cursor, PARAGRAPH_BREAK, False)
         entry_start = text.createTextCursorByRange(cursor.getEnd())
         text.insertString(cursor, entry, False)
         _apply_italics(text, entry_start.getStart(), entry)
+        _apply_links(text, entry_start.getStart(), entry)
     span = text.createTextCursorByRange(start.getStart())
     span.gotoRange(cursor.getEnd(), True)
     if is_bookmark:
@@ -471,21 +492,20 @@ def refresh_document(doc, style, library_records=None):
     """Re-render all citations and the bibliography.
 
     library_records, when given, override the snapshots stored in the
-    marks (so edits in Mendeley propagate into the document). Legacy
+    marks (so edits in Mendeley propagate into the document); a snapshot
+    whose id the library no longer has is matched by DOI or title. Legacy
     reference-mark citations are migrated to the bookmark format.
     """
     from . import engine
-    lib = dict((r["id"], r) for r in (library_records or []))
     with batch_edit(doc, "Mendeley: refresh citations"):
         _adopt_copied_citations(doc)
         cites = _collect_citations(doc)
-        clusters = []
-        for _, _, _, cluster in cites:
-            for it in cluster.get("items", []):
-                rid = it.get("rec", {}).get("id")
-                if rid in lib:
-                    it["rec"] = lib[rid]
-            clusters.append(cluster)
+        clusters = [cluster for _, _, _, cluster in cites]
+        if library_records:
+            # Matched by id, DOI or title (see engine.LibraryIndex), so
+            # citations whose work was merged or re-added in Mendeley
+            # still follow the library.
+            engine.substitute_library_records(clusters, library_records)
         rendered, entries = engine.process(clusters, style)
         keep_keys = set()
         for (kind, mark, key, cluster), text in zip(cites, rendered):

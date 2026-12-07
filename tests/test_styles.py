@@ -92,6 +92,37 @@ class TestAuthorDate(unittest.TestCase):
             styles.get_style("chicago-ad"))
         self.assertEqual(rendered[0], "(Smith and Jones 2020, 45)")
 
+    def test_grouped_citation_follows_reference_list_order(self):
+        # Picked in a jumbled order; APA sorts alphabetically like the
+        # reference list, whatever the order of selection.
+        rendered, _ = engine.process(
+            [cluster(self.by_id, "nguyen2021attention", "garcia2018stats",
+                     "who2022report")],
+            styles.get_style("apa"))
+        self.assertEqual(
+            rendered[0],
+            "(García et al., 2018; Nguyen et al., 2021; "
+            "World Health Organization, 2022)")
+
+    def test_grouped_citation_keeps_per_work_locators(self):
+        c = cluster(self.by_id, "nguyen2021attention", "garcia2018stats")
+        c["items"][0]["locator"] = "7"
+        c["items"][1]["prefix"] = "see"
+        rendered, _ = engine.process([c], styles.get_style("apa"))
+        self.assertEqual(
+            rendered[0],
+            "(see García et al., 2018; Nguyen et al., 2021, p. 7)")
+
+    def test_harvard_grouped_citation_is_chronological(self):
+        rendered, _ = engine.process(
+            [cluster(self.by_id, "who2022report", "garcia2018stats",
+                     "nguyen2021attention")],
+            styles.get_style("harvard"))
+        self.assertEqual(
+            rendered[0],
+            "(García, Müller and van der Berg, 2018; Nguyen et al., 2021; "
+            "World Health Organization, 2022)")
+
     def test_corporate_author_citation(self):
         rendered, _ = engine.process(
             [cluster(self.by_id, "who2022report")], styles.get_style("apa"))
@@ -223,6 +254,63 @@ class TestItalicSpans(unittest.TestCase):
         self.assertEqual([str(entry)[s:e] for s, e in entry.spans], ["17"])
 
 
+class TestLinkSpans(unittest.TestCase):
+    def setUp(self):
+        self.by_id = load()
+
+    def links(self, style_id, rec_id, number=None):
+        entry = styles.get_style(style_id).entry(self.by_id[rec_id],
+                                                 number=number)
+        return [(str(entry)[s:e], url) for s, e, url in entry.links]
+
+    def test_apa_doi_url_is_linked_without_trailing_stop(self):
+        self.assertEqual(
+            self.links("apa", "smith2020deep"),
+            [("https://doi.org/10.1038/s41592-020-0001-x",
+              "https://doi.org/10.1038/s41592-020-0001-x")])
+
+    def test_ieee_doi_tail_links_to_the_resolver(self):
+        self.assertEqual(
+            self.links("ieee", "smith2020deep", number=1),
+            [("10.1038/s41592-020-0001-x",
+              "https://doi.org/10.1038/s41592-020-0001-x")])
+
+    def test_resolver_url_stored_in_doi_field_is_not_doubled(self):
+        rec = dict(self.by_id["smith2020deep"],
+                   doi="https://doi.org/10.1038/s41592-020-0001-x")
+        entry = styles.get_style("apa").entry(rec)
+        self.assertEqual(entry.count("https://doi.org/"), 1)
+        self.assertTrue(entry.endswith(
+            "https://doi.org/10.1038/s41592-020-0001-x"))
+        rec["doi"] = "doi:10.1038/s41592-020-0001-x"
+        entry = styles.get_style("ieee").entry(rec, number=1)
+        self.assertTrue(entry.endswith("doi: 10.1038/s41592-020-0001-x."))
+
+    def test_entry_without_doi_or_url_has_no_links(self):
+        rec = dict(self.by_id["smith2020deep"], doi="", url="")
+        entry = styles.get_style("apa").entry(rec)
+        self.assertEqual(entry.links, ())
+
+    def test_links_are_ordered_and_within_the_text(self):
+        for style_id in ("apa", "harvard", "chicago-ad", "ieee", "vancouver"):
+            for rec_id in self.by_id:
+                entry = styles.get_style(style_id).entry(self.by_id[rec_id],
+                                                         number=1)
+                last = 0
+                for start, end, url in entry.links:
+                    self.assertLessEqual(last, start, (style_id, rec_id))
+                    self.assertLess(start, end, (style_id, rec_id))
+                    self.assertLessEqual(end, len(entry), (style_id, rec_id))
+                    self.assertTrue(url.startswith("http"), (style_id, rec_id))
+                    last = end
+
+    def test_link_spans_trim_sentence_punctuation(self):
+        self.assertEqual(
+            styles.link_spans("See https://example.org/a). Then doi:10.1/x."),
+            [(4, 25, "https://example.org/a"),
+             (37, 43, "https://doi.org/10.1/x")])
+
+
 class TestBuildClusterItems(unittest.TestCase):
     def setUp(self):
         self.by_id = load()
@@ -282,6 +370,70 @@ class TestBuildClusterItems(unittest.TestCase):
         self.assertEqual([it["rec"]["id"] for it in items],
                          ["garcia2018stats"])
         self.assertEqual(items[0]["locator"], "99")
+
+
+class TestLibraryMatching(unittest.TestCase):
+    def rec(self, **kw):
+        base = {"id": "", "type": "article-journal", "title": "",
+                "authors": [{"family": "Doe", "given": "J."}],
+                "year": None, "container": "", "volume": "", "issue": "",
+                "pages": "", "publisher": "", "place": "", "doi": "",
+                "url": "", "edition": ""}
+        base.update(kw)
+        return base
+
+    def swap(self, snapshot, library):
+        clusters = [{"items": [{"rec": snapshot}]}]
+        n = engine.substitute_library_records(clusters, library)
+        return n, clusters[0]["items"][0]["rec"]
+
+    def test_id_match_wins(self):
+        lib = [self.rec(id="a", title="One", year=2020),
+               self.rec(id="b", title="One", year=2021)]
+        n, rec = self.swap(self.rec(id="b", title="One"), lib)
+        self.assertEqual((n, rec["year"]), (1, 2021))
+
+    def test_stale_id_falls_back_to_doi_with_any_prefix(self):
+        lib = [self.rec(id="new", title="Fixed title", year=2018,
+                        doi="10.1007/978-3-319-94947-5_88")]
+        snap = self.rec(id="gone", title="Old title",
+                        doi="https://doi.org/10.1007/978-3-319-94947-5_88")
+        n, rec = self.swap(snap, lib)
+        self.assertEqual((n, rec["id"], rec["year"]), (1, "new", 2018))
+
+    def test_stale_id_falls_back_to_exact_title(self):
+        lib = [self.rec(id="new", title="Inclusive Design", year=2010)]
+        n, rec = self.swap(self.rec(id="gone", title="inclusive design."),
+                           lib)
+        self.assertEqual((n, rec["id"]), (1, "new"))
+
+    def test_near_identical_title_matches(self):
+        lib = [self.rec(id="new", year=2018, title=(
+            "Interdisciplinary-Based Development of User-Friendly "
+            "Customized 3D Printed Upper Limb Prosthesis"))]
+        snap = self.rec(id="gone", title=(
+            "Inrterdisciplinary-based Development of User-Friendly "
+            "Customized 3D Printed Upper Limb Prosthesis"))
+        n, rec = self.swap(snap, lib)
+        self.assertEqual((n, rec["year"]), (1, 2018))
+
+    def test_different_work_keeps_the_snapshot(self):
+        lib = [self.rec(id="x", title="A parametric design approach for "
+                                      "affordable customized 3D sockets")]
+        snap = self.rec(id="gone", title="A parametric design approach for "
+                                         "affordable customized 3D hands")
+        n, rec = self.swap(snap, lib)
+        self.assertEqual((n, rec["id"]), (0, "gone"))
+
+    def test_ambiguous_title_keeps_the_snapshot(self):
+        lib = [self.rec(id="x", title="Guest Editorial", year=2019),
+               self.rec(id="y", title="Guest Editorial", year=2021)]
+        n, rec = self.swap(self.rec(id="gone", title="Guest editorial"), lib)
+        self.assertEqual((n, rec["id"]), (0, "gone"))
+
+    def test_untitled_snapshot_is_left_alone(self):
+        n, rec = self.swap(self.rec(id="gone"), [self.rec(id="x", title="")])
+        self.assertEqual((n, rec["id"]), (0, "gone"))
 
 
 class TestEngine(unittest.TestCase):

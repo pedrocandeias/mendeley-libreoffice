@@ -77,13 +77,13 @@ class _RedirectCatcher(BaseHTTPRequestHandler):
 
 class MendeleyClient(object):
     def __init__(self, client_id, client_secret,
-                 redirect_uri="http://localhost:8123/",
+                 redirect_uri="http://localhost:8123",
                  tokens=None, save_tokens=None):
         self.client_id = client_id
         self.client_secret = client_secret
         # Mendeley compares the redirect URI character-for-character with
         # the app registration, so we send exactly what was configured.
-        self.redirect_uri = redirect_uri or "http://localhost:8123/"
+        self.redirect_uri = redirect_uri or "http://localhost:8123"
         parsed = urllib.parse.urlparse(self.redirect_uri)
         self.port = parsed.port or 8123
         self.tokens = tokens or {}
@@ -266,5 +266,6 @@ def map_document(d):
         "doi": ids.get("doi") or "",
         "url": websites[0] if websites else "",
         "edition": str(d.get("edition") or ""),
+        "number": str(d.get("revision") or ""),
         "collections": [],
     }

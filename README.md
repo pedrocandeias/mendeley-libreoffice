@@ -55,12 +55,32 @@ Mendeley menu appears in Writer.
 - **Mendeley menu and toolbar in Writer**: Insert Citation, Edit
   Citation, Insert Bibliography, Refresh, Import from Mendeley Cite
   (Word), Settings.
-- **Edit an existing citation**: click inside a citation and choose
-  *Edit Citation* to change its page numbers, add or remove works, or
-  adjust the prefix and suffix — no need to delete and re-insert. The
+- **Grouped citations**: search for a work and double-click it (or
+  select it and press *Add*) to move it into *Works in this citation*;
+  then search for the next one. Searching never drops works already
+  added, and *Remove* takes one back out. They all go into one
+  citation, e.g. `(Anderson et al., 2024; Baumann & Maria, 2023;
+  Chadwell et al., 2020)`. The works are ordered the way
+  the style wants — as in the reference list for APA and Chicago,
+  chronologically for Harvard, by number for IEEE and Vancouver —
+  whatever order you clicked them in, and each keeps its own page
+  numbers, prefix and suffix.
+- **Edit an existing citation**: double-click a citation, or right-click
+  it and choose *Edit Citation (Mendeley)*, or click inside it and use
+  *Mendeley ▸ Edit Citation*. You can change its page numbers, add or
+  remove works, or adjust the prefix and suffix — no need to delete and
+  re-insert. The
   picker opens with the citation's works already selected and its fields
   filled in. Works cited in the document but missing from your library
   are still listed, using the snapshot stored alongside the citation.
+- **Refresh follows your library, even after merges**: each refresh
+  re-reads every cited work from the library so corrections made in
+  Mendeley reach the document. A citation is matched by Mendeley id
+  first; when that id no longer exists (the work was merged with a
+  duplicate, deleted and re-added, or came in from a Word document)
+  it is matched by DOI, then by title, and the citation adopts the
+  library record from then on. Only a work with no match at all keeps
+  its stored snapshot.
 - **Two library sources**
   - **BibTeX file** exported from Mendeley Reference Manager
     (*File → Export All → BibTeX*). Works offline, no API keys needed —
@@ -68,8 +88,18 @@ Mendeley menu appears in Writer.
   - **Mendeley REST API**: sign in with OAuth2 and sync your library
     directly. Requires your *own* API application (client ID/secret) —
     see [Getting Mendeley API credentials](#getting-mendeley-api-credentials).
-- **Built-in citation styles**: APA 7, Harvard (Cite Them Right),
+- **Built-in citation styles**: APA 7, APA 7 in European Portuguese
+  (*s.d.*, *2.ª ed.*, *Consultado em …*), Harvard (Cite Them Right),
   Chicago 17th author-date, IEEE, Vancouver.
+- **Standards and reports**: a standard number such as
+  `ISO 7250-1:2017` (Mendeley's *Revision* field) and the edition are
+  printed after the title, never twice and never invented.
+- **Clickable DOIs and URLs**: the DOI or URL each style prints at the
+  end of an entry is a real hyperlink (the resolver URL in APA, Harvard
+  and Chicago; the bare identifier after `doi:` in IEEE and Vancouver),
+  styled with Writer's *Internet Link* character style. A DOI field
+  that holds the full `https://doi.org/...` address is recognised and
+  not doubled.
 - **Properly italicised bibliographies**: each style italicises what it
   should — the journal name and volume in APA, the journal or
   proceedings name in IEEE, the book title in a chapter reference, and
@@ -121,7 +151,7 @@ Mendeley menu appears in Writer.
 
 1. **Download the extension.** Go to the
    [Releases page](https://github.com/pedrocandeias/mendeley-libreoffice/releases/latest)
-   and, under **Assets**, click the `mendeley-libreoffice-x.y.z.oxt` file (e.g. `mendeley-libreoffice-0.6.2.oxt`) to download it.
+   and, under **Assets**, click the `mendeley-libreoffice-x.y.z.oxt` file (e.g. `mendeley-libreoffice-0.6.3.oxt`) to download it.
    (If the browser warns about an unknown file type, keep it — an `.oxt`
    file is just a LibreOffice extension package.)
 2. **Open LibreOffice Writer.**
@@ -222,6 +252,15 @@ Configuration, OAuth tokens and the library cache are stored in
 `~/.config/mendeley-libreoffice/`, with `config.json` and `tokens.json`
 readable only by you (they hold your API credentials).
 
+To add metadata Mendeley cannot store, create `record_overrides.json`
+in the same folder, keyed by the work's Mendeley id. Only
+`resource_type` (e.g. `"database"`) and `accessed` (an ISO date, printed
+as the retrieval date) are read, and they survive every sync:
+
+```json
+{"<mendeley-id>": {"resource_type": "database", "accessed": "2026-05-02"}}
+```
+
 ## Getting Mendeley API credentials
 
 The Mendeley API requires every application to identify itself with a
@@ -316,8 +355,9 @@ soffice — see each script's header:
 
 ## Known limitations
 
-- Bibliography entries carry italics only; there is no small-caps,
-  bold or superscript formatting, and in-text citations stay plain.
+- Bibliography entries carry italics and hyperlinks only; there is no
+  small-caps, bold or superscript formatting, and in-text citations
+  stay plain.
 - Citations inside text frames, headers and footers refresh correctly
   but sort after body citations for numbering purposes. Citations in
   tables and footnotes/endnotes are numbered in reading order.
@@ -358,8 +398,8 @@ in **all three** of
 then push a matching tag:
 
 ```sh
-git tag v0.6.2
-git push origin v0.6.2
+git tag v0.6.3
+git push origin v0.6.3
 ```
 
 The release workflow refuses to publish unless the tag matches all

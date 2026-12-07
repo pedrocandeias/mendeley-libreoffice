@@ -6,6 +6,8 @@ import uno
 import unohelper
 from com.sun.star.awt import XActionListener, XItemListener, XTextListener
 
+from . import picker
+
 
 # ---------------------------------------------------------------- plumbing
 
@@ -113,41 +115,38 @@ class _TextChange(unohelper.Base, XTextListener):
 
 # ---------------------------------------------------------------- insert citation
 
-def _record_label(rec):
-    fams = ", ".join(n["family"] for n in (rec.get("authors") or [])[:3])
-    if len(rec.get("authors") or []) > 3:
-        fams += " et al."
-    year = rec.get("year") or "n.d."
-    title = rec.get("title") or "(untitled)"
-    if len(title) > 70:
-        title = title[:67] + "..."
-    return "%s (%s) — %s" % (fams or "(no author)", year, title)
-
-
-def _matches(rec, query):
-    hay = " ".join([
-        " ".join(n["family"] + " " + n["given"]
-                 for n in (rec.get("authors") or [])),
-        str(rec.get("year") or ""),
-        rec.get("title") or "",
-        rec.get("container") or "",
-        rec.get("id") or "",
-        " ".join(rec.get("collections") or []),
-    ]).lower()
-    return all(tok in hay for tok in query.lower().split())
+def _set_items(list_ctrl, labels):
+    lm = list_ctrl.getModel()
+    try:
+        lm.StringItemList = tuple(labels)
+    except Exception:
+        lm.setPropertyValue("StringItemList",
+                            uno.Any("[]string", tuple(labels)))
 
 
 def insert_citation_dialog(ctx, records, preset=None):
     """Show the search/pick dialog.
 
+    The dialog has two lists: search results on top, and below them the
+    works the citation will cite. Searching changes only the results, so
+    a work once picked stays picked until the user removes it.
+
     preset, when given, is an existing cluster's item list; the dialog
-    then edits that citation — its works start selected and its page /
+    then edits that citation — its works start picked and its page /
     prefix / suffix fields start filled in.
 
     Returns a list of {'rec', 'locator', 'prefix', 'suffix'} or None.
     """
     preset_items = list(preset or [])
     editing = bool(preset_items)
+    if preset_items and records:
+        # A snapshot whose id the library no longer has (the work was
+        # merged or re-added in Mendeley) is matched by DOI or title, so
+        # the list offers the current record rather than a stale twin.
+        from . import engine
+        preset_items = [dict(it) for it in preset_items]
+        engine.substitute_library_records([{"items": preset_items}],
+                                          records)
     # A cited work may be missing from the library (deleted there, or the
     # library is unavailable), so fall back to the snapshot stored in the
     # document — otherwise editing would silently drop it.
@@ -159,11 +158,12 @@ def insert_citation_dialog(ctx, records, preset=None):
         r.get("year") or 9999))
     collections = sorted(set(
         c for r in records for c in (r.get("collections") or [])))
-    preset_ids = [it["rec"].get("id") for it in preset_items]
+    state = picker.PickState(
+        records, [it["rec"].get("id") for it in preset_items])
 
     dialog, model = make_dialog(
         ctx, "Edit Citation — Mendeley" if editing
-        else "Insert Citation — Mendeley", 300, 200)
+        else "Insert Citation — Mendeley", 300, 262)
 
     add_control(model, "FixedText", "lblSearch", 8, 8, 60, 10,
                 Label="Search library:")
@@ -175,21 +175,30 @@ def insert_citation_dialog(ctx, records, preset=None):
                     Dropdown=True)
     else:
         add_control(model, "Edit", "search", 8, 20, 284, 13)
-    add_control(model, "ListBox", "list", 8, 38, 284, 108,
+    add_control(model, "ListBox", "list", 8, 38, 284, 92,
                 MultiSelection=True)
-    add_control(model, "FixedText", "lblPages", 8, 152, 44, 10,
+    add_control(model, "Button", "add", 8, 134, 60, 14,
+                Label="Add ↓")
+    add_control(model, "FixedText", "hint", 74, 137, 218, 10, Label="")
+    add_control(model, "FixedText", "lblPicked", 8, 154, 120, 10,
+                Label="Works in this citation:")
+    add_control(model, "ListBox", "picked", 8, 166, 224, 46,
+                MultiSelection=True)
+    add_control(model, "Button", "remove", 238, 166, 54, 14,
+                Label="Remove")
+    add_control(model, "FixedText", "lblPages", 8, 220, 44, 10,
                 Label="Page(s):")
-    add_control(model, "Edit", "pages", 52, 150, 56, 12)
-    add_control(model, "FixedText", "lblPrefix", 116, 152, 34, 10,
+    add_control(model, "Edit", "pages", 52, 218, 56, 12)
+    add_control(model, "FixedText", "lblPrefix", 116, 220, 34, 10,
                 Label="Prefix:")
-    add_control(model, "Edit", "prefix", 148, 150, 56, 12)
-    add_control(model, "FixedText", "lblSuffix", 210, 152, 30, 10,
+    add_control(model, "Edit", "prefix", 148, 218, 56, 12)
+    add_control(model, "FixedText", "lblSuffix", 210, 220, 30, 10,
                 Label="Suffix:")
-    add_control(model, "Edit", "suffix", 240, 150, 52, 12)
-    add_control(model, "Button", "ok", 176, 178, 55, 15,
+    add_control(model, "Edit", "suffix", 240, 218, 52, 12)
+    add_control(model, "Button", "ok", 176, 240, 55, 15,
                 Label="Save" if editing else "Insert",
                 PushButtonType=_button_type("OK"), DefaultButton=True)
-    add_control(model, "Button", "cancel", 237, 178, 55, 15,
+    add_control(model, "Button", "cancel", 237, 240, 55, 15,
                 Label="Cancel", PushButtonType=_button_type("CANCEL"))
 
     toolkit = _smgr(ctx).createInstanceWithContext(
@@ -197,7 +206,9 @@ def insert_citation_dialog(ctx, records, preset=None):
     dialog.createPeer(toolkit, None)
 
     list_ctrl = dialog.getControl("list")
+    picked_ctrl = dialog.getControl("picked")
     search_ctrl = dialog.getControl("search")
+    hint_ctrl = dialog.getControl("hint")
     coll_ctrl = None
     if collections:
         coll_ctrl = dialog.getControl("collection")
@@ -205,90 +216,71 @@ def insert_citation_dialog(ctx, records, preset=None):
         for i, name in enumerate(collections):
             coll_ctrl.addItem(name, i + 1)
         coll_ctrl.selectItemPos(0, True)
-    shown = []          # records currently in the listbox
-    chosen_ids = [i for i in preset_ids if i]   # survives refiltering
-    updating = []       # re-entrancy guard while rebuilding the list
-    MAX_SHOWN = 300
 
-    def remember_selection():
-        """Track picks by record id so a new search cannot lose them."""
-        if updating:
-            return
-        visible = [r.get("id") for r in shown]
-        picked = [shown[p].get("id") for p in list_ctrl.getSelectedItemsPos()
-                  if 0 <= p < len(shown)]
-        for rid in picked:
-            if rid not in chosen_ids:
-                chosen_ids.append(rid)
-        for rid in visible:
-            if rid not in picked and rid in chosen_ids:
-                chosen_ids.remove(rid)
+    def show_picked():
+        _set_items(picked_ctrl,
+                   [picker.record_label(r) for r in state.picked_records()])
+        hint_ctrl.setText(state.hint())
 
-    def refilter_safe():
-        remember_selection()
-        query = search_ctrl.getText().strip()
+    def take_highlighted():
+        """Pick whatever is highlighted in the results.
+
+        Runs before every new search and on Insert, so selecting a work
+        and then searching for the next one keeps the first, whether or
+        not the user pressed Add.
+        """
+        return state.add_results(list_ctrl.getSelectedItemsPos())
+
+    def refilter():
         wanted = None
         if coll_ctrl is not None:
             pos = coll_ctrl.getSelectedItemPos()
             if pos > 0:
                 wanted = collections[pos - 1]
-        del shown[:]
-        # Already-picked works stay listed whatever the filter says, so
-        # neither a search nor the MAX_SHOWN cap can drop them.
-        for rec in records:
-            if rec.get("id") in chosen_ids:
-                shown.append(rec)
-        for rec in records:
-            if rec.get("id") in chosen_ids:
-                continue
-            if wanted is not None and \
-                    wanted not in (rec.get("collections") or []):
-                continue
-            if not query or _matches(rec, query):
-                shown.append(rec)
-                if len(shown) >= MAX_SHOWN:
-                    break
-        updating.append(True)
-        try:
-            lm = list_ctrl.getModel()
-            try:
-                lm.StringItemList = tuple(_record_label(r) for r in shown)
-            except Exception:
-                lm.setPropertyValue("StringItemList", uno.Any(
-                    "[]string", tuple(_record_label(r) for r in shown)))
-            for pos, rec in enumerate(shown):
-                if rec.get("id") in chosen_ids:
-                    list_ctrl.selectItemPos(pos, True)
-        finally:
-            updating.pop()
+        state.search(search_ctrl.getText(), wanted)
+        _set_items(list_ctrl,
+                   [picker.record_label(r) for r in state.results])
+        show_picked()
 
-    search_ctrl.addTextListener(_TextChange(refilter_safe))
-    list_ctrl.addItemListener(_ItemChange(remember_selection))
+    def on_search_changed():
+        take_highlighted()
+        refilter()
+
+    def on_add():
+        if take_highlighted():
+            refilter()
+
+    def on_remove():
+        if state.remove_positions(picked_ctrl.getSelectedItemsPos()):
+            refilter()      # removed works return to the results
+
+    search_ctrl.addTextListener(_TextChange(on_search_changed))
     if coll_ctrl is not None:
-        coll_ctrl.addItemListener(_ItemChange(refilter_safe))
+        coll_ctrl.addItemListener(_ItemChange(on_search_changed))
+    list_ctrl.addActionListener(_Action(on_add))         # double-click
+    picked_ctrl.addActionListener(_Action(on_remove))    # double-click
+    dialog.getControl("add").addActionListener(_Action(on_add))
+    dialog.getControl("remove").addActionListener(_Action(on_remove))
     if editing:
         first = preset_items[0]
         dialog.getControl("pages").setText(first.get("locator", "") or "")
         dialog.getControl("prefix").setText(first.get("prefix", "") or "")
         dialog.getControl("suffix").setText(first.get("suffix", "") or "")
-    refilter_safe()
+    refilter()
 
     result = dialog.execute()
     if result != 1:
         dialog.dispose()
         return None
-    remember_selection()
+    take_highlighted()
     locator = dialog.getControl("pages").getText().strip()
     prefix = dialog.getControl("prefix").getText().strip()
     suffix = dialog.getControl("suffix").getText().strip()
     dialog.dispose()
 
-    by_id = {}
-    for rec in records:
-        by_id.setdefault(rec.get("id"), rec)
     from . import engine
-    items = engine.build_cluster_items(chosen_ids, by_id, locator, prefix,
-                                       suffix, preset_items)
+    items = engine.build_cluster_items(state.picked, state.by_id, locator,
+                                       prefix, suffix, preset_items)
     return items or None
 
 
@@ -385,7 +377,7 @@ def settings_dialog(ctx, frame, cfg, styles, sync_bibtex_fn, sync_api_fn,
     dialog.getControl("clientId").setText(cfg.get("client_id", ""))
     dialog.getControl("clientSecret").setText(cfg.get("client_secret", ""))
     dialog.getControl("redirectUri").setText(
-        cfg.get("redirect_uri", "http://localhost:8123/"))
+        cfg.get("redirect_uri", "http://localhost:8123"))
     status = dialog.getControl("status")
     if not cfg.get("bibtex_path") and not cfg.get("client_id"):
         status.setText("Tip: in Mendeley Reference Manager use File > "
@@ -403,7 +395,7 @@ def settings_dialog(ctx, frame, cfg, styles, sync_bibtex_fn, sync_api_fn,
             dialog.getControl("clientSecret").getText().strip()
         new["redirect_uri"] = \
             dialog.getControl("redirectUri").getText().strip() \
-            or "http://localhost:8123/"
+            or "http://localhost:8123"
         return new
 
     def browse():

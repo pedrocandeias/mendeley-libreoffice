@@ -263,6 +263,26 @@ def italic_runs(doc, paragraph_index):
     return runs
 
 
+def link_runs(doc, paragraph_index):
+    """(text, url) for every hyperlinked run of one bibliography paragraph."""
+    paras = []
+    enum = doc.getText().createEnumeration()
+    while enum.hasMoreElements():
+        el = enum.nextElement()
+        if el.supportsService("com.sun.star.text.Paragraph"):
+            paras.append(el)
+    runs = []
+    portions = paras[paragraph_index].createEnumeration()
+    while portions.hasMoreElements():
+        portion = portions.nextElement()
+        try:
+            if portion.HyperLinkURL and portion.getString():
+                runs.append((portion.getString(), portion.HyperLinkURL))
+        except Exception:
+            continue
+    return runs
+
+
 def test_bibliography_italics(desktop, by_id, records):
     from mlo import document, styles
     doc = new_doc(desktop)
@@ -279,6 +299,13 @@ def test_bibliography_italics(desktop, by_id, records):
                 any("Nature Methods" in r for r in runs))
     ok &= check("APA does not italicise the article title",
                 not any("Deep learning" in r for r in runs))
+    doi = "https://doi.org/10.1038/s41592-020-0001-x"
+    ok &= check("APA links the DOI URL to the resolver",
+                link_runs(doc, 1) == [(doi, doi)])
+
+    document.refresh_document(doc, styles.get_style("ieee"), records)
+    ok &= check("IEEE links the bare DOI after 'doi:'",
+                link_runs(doc, 1) == [("10.1038/s41592-020-0001-x", doi)])
 
     # Restyling must not leave the old italics behind.
     document.refresh_document(doc, styles.get_style("vancouver"), records)
